@@ -80,6 +80,9 @@ CB_NOOP = "noop"
 CB_EXCEPT = "exc:"  # /except type buttons
 CB_AUTH = "auth:"   # /authorize buttons: auth:yes | auth:no | auth:cancel
 
+# The longest text Telegram accepts in a button tap's answer (an alert).
+_ALERT_MAX = 200
+
 # The Google sign-in tip shown by /authorize (same advice as manual-setup/authorize_youtube.py).
 _AUTH_TIP = (
     "Sign in with the Google account whose subscriptions you want watched. If "
@@ -713,7 +716,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             result = await asyncio.to_thread(youtube_playlist.add_video, video_id)
         except youtube_playlist.NotAuthorized as exc:
             log.warning("Save blocked — YouTube not connected: %s", exc)
-            await query.answer(f"⚠️ {exc}", show_alert=True)
+            # Telegram rejects an alert over 200 characters, and the expired-
+            # token reason is longer: shorten it so the tap still gets one.
+            alert = f"⚠️ {exc}"
+            if len(alert) > _ALERT_MAX:
+                alert = alert[:_ALERT_MAX - 1] + "…"
+            await query.answer(alert, show_alert=True)
             return
         except Exception as exc:  # noqa: BLE001 - never fail a Save silently
             log.warning("Failed to add %s to YouTube: %s", video_id, exc)

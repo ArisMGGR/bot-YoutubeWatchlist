@@ -820,3 +820,92 @@ def test_seeded_listing_is_capped():
     wide = checker.seeded_listing(["_" * 100] * 100, lambda s: s.replace("_", "\\_"))
     assert len(wide) <= checker.SEEDED_LIST_CHARS + len("\n…and 100 more")
     assert wide.splitlines()[-1].startswith("…and ")
+
+
+def test_auth_alert_comes_again_after_youtube_worked_in_between(offline, monkeypatch, archive_path, notifier):
+    """Regression (F-107): a break, a recovery and a second break within 6 h
+    stayed silent once the throttle was no longer reset by a good read, and
+    no test noticed."""
+    subs = _subs(1)
+    broken = [True]
+
+    def subscriptions():
+        if broken[0]:
+            raise youtube_playlist.NotAuthorized("token dead")
+        return subs
+
+    monkeypatch.setattr(youtube_playlist, "list_my_subscriptions", subscriptions)
+    state = {}
+    asyncio.run(checker.run_check(notifier, state))  # breaks: alert
+    asyncio.run(checker.run_check(notifier, state))  # still broken: throttled
+    broken[0] = False
+    asyncio.run(checker.run_check(notifier, state))  # reconnected
+    broken[0] = True
+    asyncio.run(checker.run_check(notifier, state))  # breaks again: alert again
+    assert [s for s in notifier.sent if s[0] == "auth"] == [("auth", "token dead")] * 2
+
+
+def test_new_videos_are_returned_oldest_first(offline, monkeypatch, archive_path):
+    """Regression (F-108): feeds list the newest upload first, and dropping
+    the oldest-first sort, which collect_new_videos promises, passed every
+    test, so several new videos would be notified newest first."""
+    subs = _subs(1)
+    monkeypatch.setattr(youtube_playlist, "list_my_subscriptions", lambda: subs)
+    now = datetime.now(timezone.utc)
+
+    def feed(channel_id):  # newest first, as YouTube's feed lists them
+        return "T", [
+            {"video_id": vid, "title": vid, "link": "l", "author": "a",
+             "published": (now - timedelta(hours=hours)).isoformat()}
+            for vid, hours in (("newest", 1), ("middle", 2), ("oldest", 3))
+        ]
+
+    monkeypatch.setattr(discovery, "fetch_channel_feed", feed)
+    data = archive.load(str(archive_path))
+    data["channels"] = [subs[0]["id"]]  # already seeded
+    videos, _, _ = discovery.collect_new_videos(data)
+    assert [v["video_id"] for v in videos] == ["oldest", "middle", "newest"]
+
+
+def test_is_short_says_no_when_youtube_cant_be_reached(monkeypatch):
+    """Regression (F-109): is_short promises False on a network error, so a
+    genuine video is never dropped as a Short; nothing tested it."""
+    import requests
+
+    def head(url, **kw):
+        raise requests.ConnectionError("offline")
+
+    monkeypatch.setattr(youtube.session, "head", head)
+    assert youtube.is_short("dQw4w9WgXcQ") is False
+
+
+def test_find_subscriptions_resolves_a_handle_url_or_id(monkeypatch):
+    """Regression (F-110): /except documents @handle, channel URL and UC… id
+    input, but only title matches were tested; dropping the resolution left
+    every test passing while a handle matched nothing."""
+    subs = [{"id": "UC" + "a" * 22, "title": "Alpha"}, {"id": "UC" + "b" * 22, "title": "Beta"}]
+    lookups = []
+
+    def resolve(text):
+        lookups.append(text)
+        return subs[1]["id"]
+
+    monkeypatch.setattr(discovery, "resolve_channel_id", resolve)
+    for ref in ("@betachannel", "https://www.youtube.com/@betachannel", subs[1]["id"]):
+        assert discovery.find_subscriptions(ref, subs) == [subs[1]]
+    assert lookups == ["@betachannel", "https://www.youtube.com/@betachannel", subs[1]["id"]]
+
+
+def test_resolved_exception_handles_are_cached(monkeypatch):
+    """Regression (F-111): without the cache, a handle that can't be looked
+    up on a later check (a network blip) loses its rule, and a muted channel
+    notifies again; nothing tested that the resolved id is kept."""
+    cid = "UC" + "c" * 22
+    answers = [cid, None]  # resolves once, then the lookup fails
+
+    monkeypatch.setattr(discovery, "resolve_channel_id", lambda text: answers.pop(0))
+    resolved = {}
+    rules = [("@noisy", discovery.MUTE)]
+    assert discovery._resolve_exceptions(rules, resolved) == {cid: discovery.MUTE}
+    assert resolved == {"@noisy": cid}
+    assert discovery._resolve_exceptions(rules, resolved) == {cid: discovery.MUTE}

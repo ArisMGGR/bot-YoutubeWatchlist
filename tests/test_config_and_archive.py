@@ -241,3 +241,36 @@ def test_prune_never_evicts_a_seeded_video_for_many_channels():
             archive.mark_seen(data, {"video_id": f"UC{c}-v{j}", "title": "t"}, "n", f"UC{c}")
     archive.prune(data)
     assert len(data["seen"]) == 400 * 15
+
+
+# --- daily log files -------------------------------------------------------- #
+def test_daily_log_moves_to_a_new_file_when_the_day_changes(tmp_path, monkeypatch):
+    """Regression (F-106): a handler that kept writing the first day's file
+    passed every test, though each day is meant to get its own log."""
+    import logging
+    from datetime import date
+
+    import logging_setup
+
+    days = [date(2026, 8, 11)]
+
+    class _Date:
+        @staticmethod
+        def today():
+            return days[0]
+
+    monkeypatch.setattr(logging_setup, "date", _Date)
+    handler = logging_setup.DailyFileHandler(str(tmp_path))
+    handler.setFormatter(logging.Formatter("%(message)s"))
+
+    def emit(msg):
+        handler.emit(logging.LogRecord("t", logging.INFO, __file__, 1, msg, None, None))
+
+    try:
+        emit("first day")
+        days[0] = date(2026, 8, 12)
+        emit("second day")
+    finally:
+        handler.close()
+    assert (tmp_path / "2026-08-11.log").read_text(encoding="utf-8") == "first day\n"
+    assert (tmp_path / "2026-08-12.log").read_text(encoding="utf-8") == "second day\n"
