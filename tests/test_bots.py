@@ -1367,3 +1367,173 @@ def test_add_video_is_idempotent(monkeypatch, tmp_path):
     assert youtube_playlist.add_video("dQw4w9WgXcQ") == "added"
     assert youtube_playlist.add_video("dQw4w9WgXcQ") == "exists"
     assert inserts == ["dQw4w9WgXcQ"]
+
+
+@needs_telegram
+def test_telegram_save_alert_fits_telegrams_limit(monkeypatch):
+    """Regression (F-105): the expired-token reason made Save's alert 210
+    characters; Telegram refuses an answer over 200, so the tap got none."""
+    from telegram.constants import CallbackQueryLimit
+
+    reason = (
+        "YouTube access was revoked or expired. Re-run "
+        "`python manual-setup/authorize_youtube.py` to reconnect. If this "
+        "happens every 7 days, your Google OAuth app is still in \"Testing\" "
+        "— publish it (see the README)."
+    )
+
+    def refused(vid):
+        raise tgbot.youtube_playlist.NotAuthorized(reason)
+
+    monkeypatch.setattr(tgbot.youtube_playlist, "add_video", refused)
+
+    class _Query:
+        data = f"{tgbot.CB_SAVE}dQw4w9WgXcQ"
+
+        def __init__(self):
+            self.answers = []
+
+        async def answer(self, text=None, **kw):
+            self.answers.append((text, kw))
+
+    q = _Query()
+    upd = type("U", (), {"callback_query": q, "effective_chat": type("C", (), {"id": 111, "type": "private"})()})()
+    asyncio.run(tgbot.on_button(upd, _Ctx("111")))
+    text, kw = q.answers[0]
+    assert kw.get("show_alert") is True
+    assert len(text) <= CallbackQueryLimit.ANSWER_CALLBACK_QUERY_TEXT_LENGTH
+    assert text.startswith("⚠️ YouTube access was revoked or expired.")
+
+
+@needs_discord
+def test_discord_delete_is_acknowledged_before_deleting(monkeypatch):
+    """Regression (F-112): answering a Delete click only after the message
+    is gone leaves nothing to answer, so the click shows as failed; no test
+    checked the order."""
+    monkeypatch.setattr(discordbot.config, "DISCORD_CHANNEL_ID", "")
+    events = []
+    client = discordbot.WatchlistClient()
+    client.notify_channel_id = "5"
+
+    class _Resp(_Response):
+        async def defer(self, **kw):
+            events.append("ack")
+
+    class _Message:
+        async def delete(self):
+            events.append("delete")
+
+    i = _Interaction(5, _Perms(manage_guild=True), HOME_GUILD)
+    i.response, i.followup = _Resp(), _Followup()
+    i.type = discordbot.discord.InteractionType.component
+    i.data = {"custom_id": f"{discordbot.CB_DELETE}dQw4w9WgXcQ"}
+    i.message = _Message()
+    asyncio.run(client.on_interaction(i))
+    assert events == ["ack", "delete"]
+
+
+@needs_telegram
+def test_telegram_delete_that_fails_is_answered(monkeypatch):
+    """Regression (F-113): a Delete Telegram refuses (a message over 48 hours
+    old) must still answer the tap with why; no test made the delete fail."""
+    class _Query:
+        data = f"{tgbot.CB_DELETE}dQw4w9WgXcQ"
+
+        def __init__(self):
+            self.answers = []
+
+        async def answer(self, text=None, **kw):
+            self.answers.append((text, kw))
+
+        async def delete_message(self):
+            raise tgbot.BadRequest("Message can't be deleted")
+
+    q = _Query()
+    upd = type("U", (), {"callback_query": q, "effective_chat": type("C", (), {"id": 111, "type": "private"})()})()
+    asyncio.run(tgbot.on_button(upd, _Ctx("111")))
+    assert q.answers == [("Couldn't delete — message too old", {"show_alert": True})]
+
+
+@needs_discord
+def test_discord_cancel_stops_the_authorize_wait(monkeypatch):
+    """Regression (F-114): only Telegram's Cancel was tested. A Discord Cancel
+    that left the wait running would still save the token on a later
+    approval, and block /authorize until the code expired."""
+    monkeypatch.setattr(discordbot.config, "DISCORD_CHANNEL_ID", "")
+    client = discordbot.WatchlistClient()
+    client.notify_channel_id = "5"
+    edits = []
+
+    class _Resp(_Response):
+        async def edit_message(self, **kw):
+            edits.append(kw.get("content"))
+
+    async def scenario():
+        wait = asyncio.get_running_loop().create_task(asyncio.sleep(3600))
+        client._auth_task = wait
+        i = _Interaction(5, _Perms(manage_guild=True), HOME_GUILD)
+        i.response, i.followup = _Resp(), _Followup()
+        i.type = discordbot.discord.InteractionType.component
+        i.data = {"custom_id": discordbot.CB_AUTH_CANCEL}
+        await client.on_interaction(i)
+        await asyncio.sleep(0)
+        # Checked inside the loop: asyncio.run cancels leftover tasks on exit.
+        return wait.cancelled(), client.auth_in_progress()
+
+    cancelled, still_waiting = asyncio.run(scenario())
+    assert cancelled
+    assert not still_waiting
+    assert edits and edits[0].startswith("✖️ Cancelled")
+
+
+_TWO_SUBS = [{"id": "UC" + "a" * 22, "title": "News One"}, {"id": "UC" + "b" * 22, "title": "News Two"}]
+
+
+@needs_telegram
+def test_telegram_except_refuses_an_ambiguous_name(monkeypatch):
+    """Regression (F-115): a name matching several subscriptions must list
+    them and stop, not take the first; no test sent one."""
+    monkeypatch.setattr(tgbot.discovery, "lookup_subscription", lambda text: [dict(s) for s in _TWO_SUBS])
+    ctx, upd = _Ctx("111"), _Update(111, text="News")
+    ctx.user_data = {}
+    assert asyncio.run(tgbot.except_channel(upd, ctx)) == tgbot.ConversationHandler.END
+    assert "exc_channel" not in ctx.user_data
+    assert "more than one" in upd.message.replies[0]
+    assert "News One" in upd.message.replies[0] and "News Two" in upd.message.replies[0]
+
+
+def _discord_except(monkeypatch, tmp_path, matches, name):
+    exc = tmp_path / "exceptions.txt"
+    monkeypatch.setattr(discordbot.config, "EXCEPTIONS_FILE", str(exc))
+    monkeypatch.setattr(discordbot.config, "DISCORD_CHANNEL_ID", "")
+    monkeypatch.setattr(discordbot.discovery, "lookup_subscription", lambda text: [dict(s) for s in matches])
+    client = discordbot.WatchlistClient()
+    client.notify_channel_id = "5"
+    discordbot._register_commands(client)
+
+    class _Resp(_Response):
+        async def defer(self, **kw):
+            pass
+
+    i = _Interaction(5, _Perms(manage_guild=True), HOME_GUILD)
+    i.response, i.followup = _Resp(), _Followup()
+    rule = discordbot.app_commands.Choice(name="mute", value="mute")
+    asyncio.run(client.tree.get_command("except").callback(i, name, rule))
+    return exc, i.followup.sent
+
+
+@needs_discord
+def test_discord_except_refuses_an_ambiguous_name(monkeypatch, tmp_path):
+    """Regression (F-115): the Discord side of the same gap."""
+    exc, sent = _discord_except(monkeypatch, tmp_path, _TWO_SUBS, "News")
+    assert not exc.exists()
+    assert "more than one" in sent[0] and "News One" in sent[0] and "News Two" in sent[0]
+
+
+@needs_discord
+def test_discord_except_answers_a_name_it_cannot_find(monkeypatch, tmp_path):
+    """Regression (F-116): only Telegram's no-match reply was tested; without
+    Discord's, an unknown name crashed and left the reply on "thinking"."""
+    exc, sent = _discord_except(monkeypatch, tmp_path, [], "Nobody")
+    assert not exc.exists()
+    assert sent and sent[0].startswith("❌ I couldn't find")
